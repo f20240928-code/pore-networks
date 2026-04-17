@@ -1,47 +1,96 @@
 function network = updateConductances(network)
+% updateConductances  Recompute diffusive throat conductances and continue
+%                     the cascade into the pressure solvers.
+%
+% POSITION IN THE CASCADE
+% -----------------------
+%   updateVolume
+%     └─ updateThroatSaturation
+%           └─ computeLiquidOrientation
+%                 └─ updatePoreVolume
+%                       └─ updatePoreSaturation
+%                             └─ updateConductances      ← THIS FILE
+%                                   └─ phaseClusterFinder
+%                                         └─ solveVaporPressure
+%                                               └─ solveLiquidPressure
+%
+% CONDUCTANCE MODEL
+% -----------------
+% The diffusive conductance of throat t (used by solveVaporPressure) is:
+%
+%   g_t = (A_t * D_v / L_t) * (Pg * Mv / (R * T))
+%
+% For vapour-path throats (interface, dry-liquid, boundary) the conductance
+% is the full geometric value above.
+%
+% For PARTIALLY filled porous throats (0 < S < 1) the effective diffusion
+% length through the liquid meniscus is negligible compared to the vapour
+% column, so we keep the same geometric conductance.  This is consistent
+% with using the log-transform BC at the meniscus in solveVaporPressure.
+%
+% Fully liquid porous throats have ZERO diffusive conductance (sealed).
+%
+% The result is stored in network.dynamic.diffusiveConductance.
+% It is consumed directly by solveVaporPressure via throatArea / throatLength
+% (the solver recomputes g_ij inline), so this field is primarily for
+% diagnostics and updateVaporVolume.
 
-    throatVol = network.static.merged.throatVolume;
-    throatLen = network.static.merged.throatLength;
-    throatRad = network.static.merged.throatRadius;
+% =========================================================================
+% EXTRACT
+% =========================================================================
+A    = network.static.merged.throatArea;
+L    = network.static.merged.throatLength;
+phys = network.dynamic.physThermo;
+Nt   = network.static.merged.Nt;
 
-    vaporVol = network.dynamic.vaporvolume(:,end);
+Pg   = phys.Pg;
+Mv   = phys.Mv;
+R    = phys.R;
+Tavg = phys.Tavg;
+D_v  = phys.diffusivity;
 
-    phys = network.dynamic.physThermo;
+% Current saturation
+if isfield(network.dynamic, 'throatsaturations') && ...
+        ~isempty(network.dynamic.throatsaturations)
+    throatS = network.dynamic.throatsaturations(:, end);
+else
+    throatS = network.dynamic.liquidvolume(:, end) ./ ...
+              network.static.merged.throatVolume;
+end
 
-    D_v = phys.diffusivity;
-    Pg  = phys.Pg;
-    Mv  = phys.Mv;
-    R   = phys.R;
-    T   = phys.Tavg;
+tol_S = 1e-10;
 
-    Nt = length(throatVol);
+% =========================================================================
+% FULL GEOMETRIC CONDUCTANCE (all throats)
+% =========================================================================
+g_full = (A .* D_v ./ L) .* (Pg * Mv / (R * Tavg));
 
-    G_diff = zeros(Nt,1);
+% =========================================================================
+% ZERO OUT FULLY LIQUID POROUS THROATS
+% =========================================================================
+Nt_p = network.static.merged.Nt_p;
 
-    for t = 1:Nt
-
-        Sv = vaporVol(t) / throatVol(t);
-
-        if Sv > 0
-            A = pi * throatRad(t)^2;   % IMPORTANT: no Sv scaling
-            L = throatLen(t);
-
-            G_diff(t) = (A * D_v / L) * (Pg * Mv / (R * T));
-        else
-            G_diff(t) = 0;
-        end
+g_eff = g_full;
+for t = 1:Nt_p
+    if throatS(t) >= 1 - tol_S
+        g_eff(t) = 0;
     end
+end
 
-    % Store diffusive conductance
-    if ~isfield(network.dynamic,'diffusiveConductance') || ...
-       isempty(network.dynamic.diffusiveConductance)
+% =========================================================================
+% STORE
+% =========================================================================
+network.dynamic.diffusiveConductance = g_eff;
 
-        network.dynamic.diffusiveConductance = G_diff;
-    else
-        network.dynamic.diffusiveConductance(:,end+1) = G_diff;
-    end
-
-    % Cascade
-    network = solveVaporPressure(network);
+% =========================================================================
+% CASCADE: re-detect clusters, then solve pressures
+%
+% phaseClusterFinder MUST be called here (not in the outer time loop only)
+% because saturation just changed inside updateVolume — the cluster topology
+% may have changed and solveVaporPressure depends on vaporClusters being
+% current.
+% =========================================================================
+network = phaseClusterFinder(network);
+network = solveVaporPressure(network);   % also calls solveLiquidPressure
 
 end

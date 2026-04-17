@@ -7,7 +7,7 @@ function network = runDryingSimulation(nx, ny, nz, RH, u_air, varargin)
 %
 % REQUIRED INPUTS
 %   nx, ny, nz  : porous block grid dimensions
-%   RH          : ambient relative humidity (0–1)
+%   RH          : ambient relative humidity (0-1)
 %   u_air       : air velocity at open face (m/s)
 %
 % OPTIONAL NAME-VALUE PAIRS
@@ -20,25 +20,29 @@ function network = runDryingSimulation(nx, ny, nz, RH, u_air, varargin)
 %   'plotLive'      : live saturation plot                (default: false)
 %   'dryThreshold'  : stop when mean S < this             (default: 0.01)
 %
-% CASCADE PER TIMESTEP
+% OUTER LOOP — FOUR STEPS PER TIMESTEP
+% =====================================
+%   ① phaseClusterFinder   — cluster topology from CURRENT saturation
+%   ② computePvStar        — Kelvin-corrected Pv* per throat radius
+%   ③ evaporationRateCalculator — Mdot at all meniscus throats
+%   ④ invasionPercolation  — MM/SM/ST selection + dt + updateVolume
 %
-%   ┌─ phaseClusterFinder          (liquid/vapor cluster labels)
-%   ├─ computePvStar               (Kelvin-corrected equilibrium Pv)
-%   ├─ evaporationRateCalculator   (Mdot at all interfacial throats)
-%   │
-%   └─ invasionPercolation         (MM/SM/ST classification + dt_invasion)
-%         └─ updateVolume          ← SINGLE call, ONE new time column
-%               └─ updateThroatSaturation
-%                     └─ computeLiquidOrientation
-%                           └─ updatePoreVolume
-%                                 └─ updatePoreSaturation
-%                                       └─ updateConductances
-%                                             └─ solveVaporPressure
-%                                                   └─ solveLiquidPressure
+%   Step ④ (updateVolume) fires the full internal cascade:
 %
-% NOTE: solveVaporPressure and solveLiquidPressure are called inside the
-%       cascade triggered by updateVolume → updateConductances.
-%       They must NOT be called again in the outer loop.
+%       updateThroatSaturation
+%         └─ computeLiquidOrientation
+%               └─ updatePoreVolume
+%                     └─ updatePoreSaturation
+%                           └─ updateConductances
+%                                 └─ phaseClusterFinder  (inner)
+%                                       └─ solveVaporPressure
+%                                             └─ solveLiquidPressure
+%
+%   CRITICAL: vaporFluxCalculator is NOT called in the outer loop.
+%   Vapour fluxes are computed inside evaporationRateCalculator using the
+%   Pv field that was solved at the END of the PREVIOUS timestep's cascade.
+%   Calling vaporFluxCalculator separately would double-count and corrupt
+%   poreVaporVolume.
 
 % =========================================================================
 % 0.  PARSE OPTIONS
@@ -57,51 +61,41 @@ opt = p.Results;
 
 % =========================================================================
 % 1.  INITIALISE
+%     initialiseDynamic ends with phaseClusterFinder + solveVaporPressure
+%     so the pressure fields are already valid at t = 0.
 % =========================================================================
 if opt.verbose
-    fprintf('\n╔══════════════════════════════════════════╗\n');
-    fprintf('║    Pore-Network Drying Simulation         ║\n');
-    fprintf('╠══════════════════════════════════════════╣\n');
-    fprintf('║  Grid : %3d × %3d × %3d                  ║\n', nx, ny, nz);
-    fprintf('║  RH   : %.2f    u_air : %.4f m/s       ║\n', RH, u_air);
-    fprintf('╚══════════════════════════════════════════╝\n\n');
+    fprintf('\n+------------------------------------------+\n');
+    fprintf('|   Pore-Network Drying Simulation         |\n');
+    fprintf('+------------------------------------------+\n');
+    fprintf('|  Grid : %3d x %3d x %3d                  |\n', nx, ny, nz);
+    fprintf('|  RH   : %.2f    u_air : %.4f m/s       |\n', RH, u_air);
+    fprintf('+------------------------------------------+\n\n');
 end
 
 network = initialiseDynamic(nx, ny, nz, RH, u_air);
 
-Nt_p      = network.static.merged.Nt_p;
+Nt_p = network.static.merged.Nt_p;
 
 % =========================================================================
-% 2.  HISTORY INITIALISATION
-% =========================================================================
-network.dynamic.history.time        = 0;
-network.dynamic.history.S_mean      = 1;
-network.dynamic.history.numLiqClust = 0;
-network.dynamic.history.numVapClust = 0;
-network.dynamic.history.Mdot_total  = 0;
-network.dynamic.history.dt          = 0;
-network.dynamic.history.numMM       = 0;
-
-% =========================================================================
-% 3.  LIVE PLOT
+% 2.  LIVE PLOT
 % =========================================================================
 if opt.plotLive
-    hFig  = figure('Name','Drying simulation – live', ...
-                   'Color',[0.10 0.10 0.12], 'NumberTitle','off');
-    hAx   = axes(hFig, 'Color',[0.10 0.10 0.12], ...
-                 'XColor',[0.80 0.80 0.80], 'YColor',[0.80 0.80 0.80], ...
-                 'GridColor',[0.35 0.35 0.35]);
-    hLine = plot(hAx, NaN, NaN, '-', 'Color',[0.25 0.72 1.0], 'LineWidth', 1.8);
-    xlabel(hAx, 'Time (s)',            'Color',[0.80 0.80 0.80]);
-    ylabel(hAx, 'Mean throat S (–)',   'Color',[0.80 0.80 0.80]);
-    title(hAx,  'Pore-network drying', 'Color','w', 'FontSize', 13);
+    hFig  = figure('Name', 'Drying simulation - live', ...
+                   'Color', [0.10 0.10 0.12], 'NumberTitle', 'off');
+    hAx   = axes(hFig, 'Color', [0.10 0.10 0.12], ...
+                 'XColor', [0.80 0.80 0.80], 'YColor', [0.80 0.80 0.80]);
+    hLine = plot(hAx, NaN, NaN, '-', 'Color', [0.25 0.72 1.0], 'LineWidth', 1.8);
+    xlabel(hAx, 'Time (s)');
+    ylabel(hAx, 'Mean throat S (-)');
+    title(hAx,  'Pore-network drying', 'FontSize', 13);
     ylim(hAx, [0 1.05]);
     grid(hAx, 'on');
     drawnow;
 end
 
 % =========================================================================
-% 4.  MAIN TIME LOOP
+% 3.  MAIN TIME LOOP
 % =========================================================================
 t_now = 0;
 step  = 0;
@@ -111,46 +105,50 @@ while t_now < opt.tMax
     step = step + 1;
 
     % ------------------------------------------------------------------
-    % ① PHASE DETECTION — must be first, all other steps depend on it
+    % STEP ①  PHASE DETECTION
+    % Refreshes cluster topology and all phase flags from the saturation
+    % field that was left by the PREVIOUS cascade (or by initialisation).
     % ------------------------------------------------------------------
     network = phaseClusterFinder(network);
 
     % ------------------------------------------------------------------
-    % ② KELVIN CORRECTION — update Pv_star per throat radius
+    % STEP ②  KELVIN CORRECTION
+    % Updates Pv_star(t) = Psat * exp(-KelvinConst / r(t))
+    % for all partial and interface throats.
     % ------------------------------------------------------------------
     network = computePvStar(network);
 
     % ------------------------------------------------------------------
-    % ③ EVAPORATION RATES
-    %   Uses Pv and Pl from the PREVIOUS cascade end (or initialisation).
-    %   These are up-to-date because the cascade ends with
-    %   solveVaporPressure → solveLiquidPressure.
+    % STEP ③  EVAPORATION RATES
+    % Uses Pv and Pl from the END of the previous cascade.
+    % These are up-to-date: the cascade always ends with solveLiquidPressure.
     % ------------------------------------------------------------------
-    isPartial_now   = network.dynamic.phase.isPartial;
-    isInterface_now = network.dynamic.phase.isInterface;
+    isPartial_now    = network.dynamic.phase.isPartial;
+    isInterface_now  = network.dynamic.phase.isInterface;
     interfaceThroats = find(isPartial_now | isInterface_now);
 
+    % Pores currently scheduled for vaporisation (queue cleared each step)
     interfacePores = network.dynamic.poreVaporisationQueue.poreIDs;
-    if isempty(interfacePores), interfacePores = []; end
+    if isempty(interfacePores)
+        interfacePores = [];
+    end
 
     evapResult = evaporationRateCalculator(network, interfaceThroats, interfacePores);
 
     % ------------------------------------------------------------------
-    % ④ INVASION PERCOLATION
-    %   → identifies MM / SM / ST throats
-    %   → computes dt_invasion
-    %   → calls updateVolume (ONE call)
-    % which fires the full cascade internally:
-    %       updateThroatSaturation → computeLiquidOrientation
-    %       → updatePoreVolume → updatePoreSaturation
-    %       → updateConductances → solveVaporPressure → solveLiquidPressure
+    % STEP ④  INVASION PERCOLATION
+    % Selects MM/SM/ST, computes dt_invasion, calls updateVolume ONCE.
+    % updateVolume fires the full cascade (including pressure solvers).
+    % After this call:
+    %   - saturation, orientation, pore volumes are updated
+    %   - cluster topology is refreshed (phaseClusterFinder inside cascade)
+    %   - Pv and Pl fields are solved for the NEW saturation state
     % ------------------------------------------------------------------
     network = invasionPercolation(network, evapResult);
 
-    % The timestep is whatever invasionPercolation determined
     dt = network.dynamic.dt_invasion;
 
-    % Guard: if nothing is happening (fully dry or fully liquid) use dtMax
+    % Guard: nothing happening → use dtMax to avoid infinite loop
     if dt <= 0 || ~isfinite(dt)
         dt = opt.dtMax;
     end
@@ -160,12 +158,12 @@ while t_now < opt.tMax
     dt = min(dt, opt.dtMax);
 
     % ------------------------------------------------------------------
-    % ⑤ ADVANCE TIME
+    % STEP ⑤  ADVANCE TIME
     % ------------------------------------------------------------------
     t_now = t_now + dt;
 
     % ------------------------------------------------------------------
-    % ⑥ DIAGNOSTICS
+    % STEP ⑥  DIAGNOSTICS
     % ------------------------------------------------------------------
     throatS_porous = network.dynamic.throatsaturations(1:Nt_p, end);
     S_mean         = mean(throatS_porous);
@@ -184,15 +182,15 @@ while t_now < opt.tMax
     network.dynamic.history.numMM(end+1)       = nMM;
 
     % ------------------------------------------------------------------
-    % ⑦ CONSOLE OUTPUT
+    % STEP ⑦  CONSOLE OUTPUT
     % ------------------------------------------------------------------
-    if opt.verbose && (mod(step,10) == 0 || step == 1)
+    if opt.verbose && (mod(step, 10) == 0 || step == 1)
         fprintf('Step %5d | t = %8.3f s | dt = %8.3e s | S = %.4f | LiqClust = %3d | MM = %3d\n', ...
                 step, t_now, dt, S_mean, nc_liq, nMM);
     end
 
     % ------------------------------------------------------------------
-    % ⑧ LIVE PLOT UPDATE
+    % STEP ⑧  LIVE PLOT
     % ------------------------------------------------------------------
     if opt.plotLive && mod(step, 5) == 0
         set(hLine, 'XData', network.dynamic.history.time, ...
@@ -202,29 +200,29 @@ while t_now < opt.tMax
     end
 
     % ------------------------------------------------------------------
-    % ⑨ SNAPSHOT SAVE
+    % STEP ⑨  SNAPSHOT SAVE
     % ------------------------------------------------------------------
     if ~isempty(opt.savePath) && mod(step, opt.saveInterval) == 0
         fname = fullfile(opt.savePath, sprintf('snapshot_%06d.mat', step));
         save(fname, 'network', '-v7.3');
         if opt.verbose
-            fprintf('  [snapshot saved → %s]\n', fname);
+            fprintf('  [snapshot saved -> %s]\n', fname);
         end
     end
 
     % ------------------------------------------------------------------
-    % ⑩ TERMINATION CHECKS
+    % STEP ⑩  TERMINATION CHECKS
     % ------------------------------------------------------------------
     if S_mean < opt.dryThreshold
         if opt.verbose
-            fprintf('\n  ✓ Domain dried out  (S = %.5f).  Stopping.\n', S_mean);
+            fprintf('\n  Domain dried out (S = %.5f).  Stopping.\n', S_mean);
         end
         break
     end
 
     if Mdot_all <= 0 && step > 5
         if opt.verbose
-            fprintf('\n  ✓ No active evaporation.  Stopping.\n');
+            fprintf('\n  No active evaporation.  Stopping.\n');
         end
         break
     end
@@ -232,16 +230,16 @@ while t_now < opt.tMax
 end  % while
 
 % =========================================================================
-% 5.  WRAP-UP
+% 4.  WRAP-UP
 % =========================================================================
 if opt.verbose
-    fprintf('\n──────────────────────────────────────────\n');
+    fprintf('\n------------------------------------------\n');
     fprintf('  Simulation complete.\n');
     fprintf('  Total steps  : %d\n',   step);
     fprintf('  Simulated t  : %.3f s\n', t_now);
     fprintf('  Final S_mean : %.5f\n', ...
             mean(network.dynamic.throatsaturations(1:Nt_p, end)));
-    fprintf('──────────────────────────────────────────\n\n');
+    fprintf('------------------------------------------\n\n');
 end
 
 if opt.plotLive

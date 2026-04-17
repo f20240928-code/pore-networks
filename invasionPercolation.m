@@ -1,12 +1,16 @@
 function network = invasionPercolation(network, evapResult)
 % invasionPercolation  Non-viscous invasion percolation per liquid cluster.
 %
-% Implements invasion rules from Section 3.2.2.3 / Chapter 4.2.
+% Implements Section 3.2.2.3 / Chapter 4.2 of the thesis.
 %
 % ROLE IN THE CASCADE
-%   Called by runDryingSimulation after evaporationRateCalculator.
-%   Does NOT write to liquidvolume or throatsaturations directly.
-%   All volume changes go through updateVolume, which fires:
+% -------------------
+%   Called by runDryingSimulation AFTER evaporationRateCalculator.
+%   Determines the controlling (MM) throat for each liquid cluster,
+%   computes the global timestep dt_invasion, then drains the MM throat
+%   (and any isolated single throats) via ONE call to updateVolume.
+%
+%   updateVolume fires the full cascade automatically:
 %
 %     updateVolume
 %       └─ updateThroatSaturation
@@ -14,31 +18,36 @@ function network = invasionPercolation(network, evapResult)
 %                   └─ updatePoreVolume
 %                         └─ updatePoreSaturation
 %                               └─ updateConductances
-%                                     └─ solveVaporPressure
-%                                           └─ solveLiquidPressure
+%                                     └─ phaseClusterFinder
+%                                           └─ solveVaporPressure
+%                                                 └─ solveLiquidPressure
+%
+%   invasionPercolation does NOT call any solver directly.
+%   It does NOT write to liquidvolume, throatsaturations, Pv, or Pl.
 %
 % ALGORITHM
-%   For each evaporating liquid cluster (sum Mdot_ev > 0):
-%     Step 2 — classify as evaporating or not
-%     Step 3 — MM throat = argmax(Pl_liquid_side)  over interfacial throats
-%              (Eq. 4.26 — highest Pl = lowest Pc = widest throat)
-%     Step 4 — dt_m,nc = rho_l * S_MM * V_MM / sum(Mdot_ev,K)  (Eq. 4.27)
-%     SM     — all other interface throats receive liquid from MM
+% ---------
+%   For each evaporating liquid cluster K:
+%     Step 2 — sum Mdot across all interfacial throats of K.
+%     Step 3 — MM = argmax(Pl at the liquid-side pore) over interfacial
+%              throats.  (Highest Pl = lowest Pc = widest meniscus, Eq.4.26)
+%     Step 4 — dt_m,nc = rho_l * S_MM * V_MM / Mdot_K   (Eq.4.27)
 %
 %   For isolated single throats ST:
-%     Step 5 — dt_m,ns = rho_l * S_ns * V_ns / Mdot_ev,ns  (Eq. 4.28)
+%     Step 5 — dt_m,ns = rho_l * S_ns * V_ns / Mdot_ns   (Eq.4.28)
 %
-%   Global dt_invasion = min over all clusters and STs.
-%   Only MM and ST throats are drained (by Mdot_total * dt / rho_l).
+%   dt_global = min(all dt_m).
+%   Only MM and ST throats are drained this step.
+%   SM throats (fed by capillary pumping from MM) are left unchanged.
 %
 % INPUTS
-%   network    : struct — post phaseClusterFinder + solveVaporPressure
+%   network    : struct — post phaseClusterFinder + pressure solvers
 %   evapResult : struct — from evaporationRateCalculator(network, tIDs, pIDs)
 %
 % OUTPUT
-%   network.dynamic.dt_invasion      scalar timestep [s]
-%   network.dynamic.phase.throatRole Nt×1 (0=none,1=MM,2=SM,3=ST)
-%   network.dynamic.invasionLog      appended event record
+%   network.dynamic.dt_invasion      — scalar timestep [s]
+%   network.dynamic.phase.throatRole — Nt×1  (0=none, 1=MM, 2=SM, 3=ST)
+%   network.dynamic.invasionLog      — appended event record
 
 % =========================================================================
 % UNPACK
@@ -49,7 +58,7 @@ throatVol = network.static.merged.throatVolume;
 
 rho_l = network.dynamic.physThermo.rho_l;
 
-% Current state — read only, never written here
+% Read latest liquid volumes and saturations (written by cascade)
 liquidVol = network.dynamic.liquidvolume(:, end);
 
 if isfield(network.dynamic, 'throatsaturations') && ...
@@ -59,9 +68,14 @@ else
     throatS = liquidVol ./ throatVol;
 end
 
-Pl = network.dynamic.Pl(:, end);   % from solveLiquidPressure
+% Liquid pressure (written by solveLiquidPressure in cascade)
+if isempty(network.dynamic.Pl)
+    Pl = zeros(network.static.merged.Np, 1);
+else
+    Pl = network.dynamic.Pl(:, end);
+end
 
-% Phase flags from most-recent phaseClusterFinder call
+% Phase flags — current after last phaseClusterFinder call (inside cascade)
 isPartial     = network.dynamic.phase.isPartial;
 isInterface   = network.dynamic.phase.isInterface;
 isInterfacial = isPartial | isInterface;
@@ -71,9 +85,9 @@ clusters      = network.dynamic.liquidClusters.Clusters;
 numClusters   = network.dynamic.liquidClusters.numberOfClusters;
 singleThroats = network.dynamic.liquidClusters.isolatedThroats;
 
-% Mdot lookup from evapResult (evaporationRateCalculator output)
+% Build Mdot lookup from evapResult
 Mdot_throat = zeros(Nt, 1);
-for k = 1:length(evapResult.throats)
+for k = 1:numel(evapResult.throats)
     rec = evapResult.throats(k);
     if rec.id > 0 && rec.active
         Mdot_throat(rec.id) = rec.Mdot;
@@ -83,11 +97,11 @@ end
 % =========================================================================
 % INITIALISE OUTPUTS
 % =========================================================================
-throatRole = zeros(Nt, 1);  % 0=none | 1=MM | 2=SM | 3=ST
+throatRole = zeros(Nt, 1);   % 0=none | 1=MM | 2=SM | 3=ST
 
-defaultRec = struct('clusterID',0,'evaporating',false, ...
-                    'MM_throat',0,'SM_throats',[], ...
-                    'Mdot_total',0,'dt_m',inf);
+defaultRec = struct('clusterID', 0, 'evaporating', false, ...
+                    'MM_throat', 0, 'SM_throats', [], ...
+                    'Mdot_total', 0, 'dt_m', inf);
 if numClusters > 0
     clusterInvasion = repmat(defaultRec, numClusters, 1);
 else
@@ -95,14 +109,14 @@ else
 end
 
 % =========================================================================
-% STEPS 2–4 — PER CLUSTER
+% STEPS 2-4 — PER CLUSTER
 % =========================================================================
 for nc = 1:numClusters
 
     cid      = clusters{nc}.ID;
     bThroats = clusters{nc}.BoundaryThroats;
 
-    % Only throats with an active meniscus
+    % Only boundary throats that have an active meniscus
     ifThroats = bThroats(isInterfacial(bThroats));
 
     clusterInvasion(nc).clusterID = cid;
@@ -112,7 +126,7 @@ for nc = 1:numClusters
         continue
     end
 
-    % --- Step 2: classify cluster ----------------------------------------
+    % Step 2: total evaporation rate for this cluster
     Mdot_cluster = sum(Mdot_throat(ifThroats));
     clusterInvasion(nc).Mdot_total = Mdot_cluster;
 
@@ -122,14 +136,13 @@ for nc = 1:numClusters
     end
     clusterInvasion(nc).evaporating = true;
 
-    % --- Step 3: find MM throat (Eq. 4.26) --------------------------------
-    % Pl at the liquid-side pore is the correct proxy for Pl,ij.
-    % solveLiquidPressure already embeds the Pc jump at each meniscus,
-    % so taking max(Pl(i), Pl(j)) selects the liquid-side value.
-    Pl_if = zeros(length(ifThroats), 1);
-    for k = 1:length(ifThroats)
+    % Step 3: MM throat — highest Pl on the liquid side (Eq.4.26)
+    Pl_if = zeros(numel(ifThroats), 1);
+    for k = 1:numel(ifThroats)
         t = ifThroats(k);
-        Pl_if(k) = max(Pl(Throats(t,1)), Pl(Throats(t,2)));
+        % max() selects the liquid-side pore (solveLiquidPressure embeds
+        % the capillary jump, so the liquid-side value is always higher)
+        Pl_if(k) = max(Pl(Throats(t, 1)), Pl(Throats(t, 2)));
     end
 
     [~, idx_MM] = max(Pl_if);
@@ -138,10 +151,10 @@ for nc = 1:numClusters
     clusterInvasion(nc).MM_throat  = t_MM;
     clusterInvasion(nc).SM_throats = ifThroats(ifThroats ~= t_MM);
 
-    throatRole(t_MM)                           = 1;  % MM
-    throatRole(clusterInvasion(nc).SM_throats) = 2;  % SM
+    throatRole(t_MM)                           = 1;   % MM
+    throatRole(clusterInvasion(nc).SM_throats) = 2;   % SM
 
-    % --- Step 4: cluster timestep (Eq. 4.27) ------------------------------
+    % Step 4: cluster timestep (Eq.4.27)
     S_MM = throatS(t_MM);
     V_MM = liquidVol(t_MM);
 
@@ -153,11 +166,11 @@ for nc = 1:numClusters
 end
 
 % =========================================================================
-% STEP 5 — SINGLE THROATS (Eq. 4.28)
+% STEP 5 — ISOLATED (SINGLE) THROATS  (Eq.4.28)
 % =========================================================================
-nST = length(singleThroats);
-defaultST = struct('throatID',0,'Mdot',0,'dt_m',inf);
-stInvasion = repmat(defaultST, max(nST,1), 1);
+nST = numel(singleThroats);
+defaultST = struct('throatID', 0, 'Mdot', 0, 'dt_m', inf);
+stInvasion = repmat(defaultST, max(nST, 1), 1);
 
 for k = 1:nST
     ns      = singleThroats(k);
@@ -167,7 +180,7 @@ for k = 1:nST
 
     if Mdot_ns > 0 && throatS(ns) > 0 && liquidVol(ns) > 0
         stInvasion(k).dt_m = rho_l * throatS(ns) * liquidVol(ns) / Mdot_ns;
-        throatRole(ns) = 3;  % ST
+        throatRole(ns) = 3;   % ST
     else
         stInvasion(k).dt_m = inf;
     end
@@ -196,17 +209,13 @@ if ~isfinite(dt_global) || dt_global <= 0
 end
 
 % =========================================================================
-% DRAIN VIA updateVolume  (fires full cascade)
+% DRAIN VIA updateVolume  (fires full cascade — ONE call only)
 %
-% Only MM and ST throats lose liquid this step.
-% SM throats are explicitly NOT drained — they are fed by capillary
-% pumping from the MM throat (Fig. 4.9a).
+% Only MM and ST throats are drained.
+% SM throats are fed by capillary pumping from MM — do NOT drain them.
 %
 % dV_MM = (Mdot_cluster / rho_l) * dt_global
 % dV_ST = (Mdot_ns      / rho_l) * dt_global
-%
-% Passing all drains in one updateVolume call is critical: it creates
-% exactly ONE new time column and fires the cascade exactly once.
 % =========================================================================
 if dt_global > 0
 
@@ -214,7 +223,7 @@ if dt_global > 0
     drain_dV  = zeros(numClusters + nST, 1);
     nDrain    = 0;
 
-    % MM throats
+    % MM throats (one per cluster)
     for nc = 1:numClusters
         if ~clusterInvasion(nc).evaporating, continue; end
         t_MM     = clusterInvasion(nc).MM_throat;
@@ -229,7 +238,7 @@ if dt_global > 0
         drain_dV(nDrain)  = dV;
     end
 
-    % ST throats
+    % Isolated single throats
     for k = 1:nST
         ns      = stInvasion(k).throatID;
         Mdot_ns = stInvasion(k).Mdot;
@@ -247,13 +256,14 @@ if dt_global > 0
     drain_dV  = drain_dV(1:nDrain);
 
     if nDrain > 0
-        % ONE call — ONE new column — cascade fires exactly once
+        % ONE call → ONE new time column → cascade fires exactly once.
+        % Do NOT call any solver before or after this call in this function.
         network = updateVolume(network, drain_ids, drain_dV, [], []);
     end
 end
 
 % =========================================================================
-% LOG AND EXPOSE
+% LOG AND EXPOSE RESULTS
 % =========================================================================
 invasionLog.dt_global       = dt_global;
 invasionLog.clusterInvasion = clusterInvasion;
